@@ -70,16 +70,23 @@ To include them, post the page's form with the options applied:
 
 The response's list then includes past events; the same form (with the pair) is used for the bulk post. Other view options (Published, Draft, Pending, Submitted, Declined) are on by default. Archived events live in a separate "Go to Archives" view and are not cleared. Recurring series may open a series choice in the UI; untested.
 
-### 3.3 Agenda Center (page-driven)
+### 3.3 Agenda Center (direct requests, since 0.8.1)
 
-Direct POSTs to the agenda and item bulk endpoints return 404 when made from script; they only work when the page posts its own form. The engine therefore keeps the category page open in a hidden iframe and calls the page's own functions:
+Up to 0.8.0 the engine drove the category page's own functions (`agendaBulkActionsEx`, `itemBulkActionsEx`) in a hidden iframe. That cannot work from the Chrome extension: its scripts are kept apart from the page's, so those functions are not visible ("is not a function"). They also ask with a browser `confirm` box and redraw the list in place rather than reloading the page. Clearing Agenda Center contents therefore never worked in the extension build; only empty categories were deleted.
 
-- Page: `/Admin/AgendaCenter/Category/Detail/{id}`. The list checkboxes are rendered after load, so they are not in a plain fetch of the page.
-- Agendas: check `cboxPublishedAgenda` then `agendaBulkActionsEx('unpublish', id, true, false, false, name)`; then check `cboxUnpublishedAgenda` and call `agendaBulkActionsEx('delete', ...)`. Deleting an agenda also deletes its items.
-- Loose items: click the `lnkItems` tab, check the item checkboxes (for example `cboxSubmittedItems`), call `itemBulkActionsEx('delete', id, true)`. Items delete directly; no unpublish step.
-- Default items: click `lnkDefaultItems`, check `cboxDefaultItems`, same call.
-- `confirm`/`alert` in the frame are stubbed; each call is followed by waiting for the frame to reload; a pass with no change stops the loop.
-- Underlying endpoints (for reference, from `ListScreen.js`): `/Admin/AgendaCenter/Agenda/BulkUnpublish/?agendaIDs=`, `Agenda/BulkDelete/?agendaIDs=`, `Item/BulkDelete/?itemIDs=`.
+0.8.1 sends the same requests those functions send (`ListScreen.js`, `redrawPanel`): a POST with `X-Requested-With: XMLHttpRequest` and a urlencoded body `currentComment=`. With that header the endpoints answer 200 (the 404 seen earlier from script is not reproduced).
+
+- Lists (the page loads them the same way; 25 per page, so page 1 is re-read after every action):
+  - Agendas: `GET /Admin/AgendaCenter/Agenda/AgendaList?categoryID={id}&page=1`, checkboxes `cboxPublishedAgenda` / `cboxUnpublishedAgenda`.
+  - Items: `GET /Admin/AgendaCenter/Item/ItemList?categoryID={id}&defaultItems=False&page=1`, checkboxes such as `cboxSubmittedItems`.
+  - Default items: `GET /Admin/AgendaCenter/Item/ItemList?categoryID={id}&defaultItems=True&page=0`, checkboxes `cboxDefaultItems`.
+- Actions:
+  - `POST /Admin/AgendaCenter/Agenda/BulkUnpublish/?agendaIDs={ids}&categoryID={id}&page=1`
+  - `POST /Admin/AgendaCenter/Agenda/BulkDelete/?agendaIDs={ids}&categoryID={id}&page=1` (deletes the agendas' items too)
+  - `POST /Admin/AgendaCenter/Item/BulkDelete/?itemIDs={ids}&categoryID={id}&defaultItems={true|false}`
+- The reply is the redrawn list HTML, or JSON `{"ErrorMessage": ...}` on a refusal, which is reported.
+- Verified live (0.8.1, training site): all 13 Agenda Center categories cleared and deleted in one run, 756 agendas (published and draft; the largest category had 225), 0 failed. Agenda/BulkUnpublish and Agenda/BulkDelete were exercised; Item/BulkDelete uses the same form but the site had no loose or default items, so it is not yet exercised live.
+- View options (Published, Draft, Submitted, Declined) are stored per user; an agenda hidden by them is not listed, so its category is reported "not deleted". Archived agendas are not handled.
 
 ### 3.4 Form Center (forms in a category)
 

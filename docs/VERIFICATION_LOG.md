@@ -134,3 +134,18 @@ Run from the extension in Chrome, automated through a test build (`node build.js
 | Paged clearing (category with many items), signed-out mid-run | Sim / not tested live | Paged clearing simulated offline (47 items, 10 per page; 2 undeletable reported correctly) |
 
 All 0.8.0 test data (ZZ categories in 10 modules, ZZ folders in both repositories) was removed by the Destroy run above.
+
+## 10. 0.8.1 Agenda Center clearing (2026-12-10, live on a CivicPlus training site)
+
+Problem found by a user run: every Agenda Center category came back "not deleted" with `w.agendaBulkActionsEx is not a function`. The extension cannot call functions the page defines, so clearing Agenda Center contents never worked in the extension build (0.7.0 and 0.8.0); only empty Agenda categories could be deleted, which is why the 0.8.0 ZZ tests (empty categories) passed.
+
+Fix: 0.8.1 sends the page's own requests directly (see MODULE_MECHANISMS 3.3).
+
+| Check | Result |
+|---|---|
+| Single request test: Agenda/BulkDelete on a ZZ draft agenda | Live: 200, agenda gone |
+| Destroy, all 13 Agenda Center categories, contents cleared first, one run | Live: destroyed 13, not deleted 0, failed 0. Agendas removed per category 1, 1, 100, 90, 225, 1, 2, 195, 2, 11, 3, 124, 1 (756 in all, matching the counts before the run). Reread afterwards: 0 categories left |
+| Dry run keeps the ticked list | Live: the Live run started straight after a Dry run with all 13 still ticked |
+| Item/BulkDelete (loose and default items) | Not exercised: the site had none |
+
+Note: Chrome was first still running a 0.8.0 copy from a downloaded zip and showed the old error; after loading this folder and refreshing the tab, 0.8.1 ran as above. Check the version on chrome://extensions before testing.

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Relay - Bulk Destroy (All Modules)
 // @namespace    civicplus.internal
-// @version      0.8.0
+// @version      0.8.1
 // @description  Destroy counterpart to the bulk category creator. One XLSX, one sheet per module, same sheet names and "Name" column. For each listed category: clears everything inside it, unpublishes it, then deletes it. Dry run first, then a typed-confirmation Live run.
 // @match        *://*/Admin/*
 // @match        *://*/admin/*
@@ -153,22 +153,6 @@
   //   clearItems(id,log)-> optional; empties the category, returns { cleared, remaining }
   // The engine re-lists after each step to verify.
 
-  // Frame that stays open so a page's own scripts can be driven (used where the page posts its own forms).
-  function openFrame(path) {
-    return new Promise((resolve, reject) => {
-      const f = document.createElement('iframe');
-      f.style.cssText = 'position:fixed;left:-9999px;top:0;width:1200px;height:900px;visibility:hidden';
-      const timer = setTimeout(() => { f.remove(); reject(new Error('Timed out loading ' + path)); }, 25000);
-      f.onload = () => { clearTimeout(timer); resolve(f); };
-      f.src = path;
-      document.body.append(f);
-    });
-  }
-  const afterLoad = (f, ms) => new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error('Page did not respond')), ms || 20000);
-    f.onload = () => { clearTimeout(t); setTimeout(resolve, 900); };
-  });
-
   // Generic content sweep for modules with a checkbox bulk form. state() -> { pub:[ids], unpub:[ids], bulk(action, field, ids) }.
   // Unpublishes everything published, deletes everything unpublished, re-reads, and repeats until nothing is left.
   // RELAY FIX: item lists can be paged, so the next page can bring back the same NUMBER of rows with different
@@ -213,63 +197,52 @@
     },
     async unpublish(id) { return post('/Admin/AgendaCenter/Category/BulkUnpublish/' + Q + 'categoryIDs=,' + id); },
     async remove(id) { return post('/Admin/AgendaCenter/Category/BulkDelete/' + Q + 'categoryIDs=' + id); },
-    // The agenda/item bulk endpoints only work when the page posts its own form, so this drives the category
-    // page's own bulk functions in a hidden frame: unpublish agendas, delete agendas (which deletes their
-    // items), then delete the loose items and default items.
-    // RELAY FIX: progress is judged by which checkboxes (ids) are on the page, not by their counts; a page
-    // that does not reload in time is noted and the page is reloaded, instead of silently ending the clear
-    // and reporting the count from before the last action.
+    // RELAY FIX (0.8.1): the category page's own bulk functions (agendaBulkActionsEx, itemBulkActionsEx) cannot be
+    // called from an extension, whose scripts are kept apart from the page's; they also ask with a browser confirm
+    // box and redraw the list in place instead of reloading. So this sends the same requests those functions send
+    // (ListScreen.js: redrawPanel posts to Agenda/BulkUnpublish, Agenda/BulkDelete, Item/BulkDelete) and reads the
+    // lists from the same URLs the page loads them from (Agenda/AgendaList, Item/ItemList). The lists are paged
+    // (25 per page), so page 1 is re-read after every action and clearLoop repeats until nothing is left.
+    // Order: unpublish agendas, delete agendas (which deletes their items), then loose items, then default items.
     async clearItems(id) {
-      const url = '/Admin/AgendaCenter/Category/Detail/' + id;
-      const f = await openFrame(url);
-      const notes = [], seen = new Set();
-      let prev = '', stuck = 0, slow = 0;
-      const read = () => {
-        if (isSignInUrl(f.contentWindow.location.href)) throw new RelayStop('Signed out of Central while clearing Agenda Center. Sign in again and re-run.');
-        const d = f.contentDocument;
-        if (isErrorPage(d)) throw new Error('The site showed "An error has occurred" on the Agenda category page');
-        const boxes = re => [...d.querySelectorAll('input[type=checkbox][name]')].filter(c => re.test(c.name));
-        const r = { pubA: boxes(/^cboxPublishedAgenda$/), unpubA: boxes(/^cboxUnpublishedAgenda$/), items: boxes(/^cbox(?!Default)\w*Items$/), defs: boxes(/^cboxDefaultItems$/) };
-        r.all = r.pubA.concat(r.unpubA, r.items, r.defs);
-        r.all.forEach(c => seen.add(c.name + ':' + c.value));
+      const notes = [];
+      const cat = 'categoryID=' + encodeURIComponent(id);
+      const ids = (doc, re) => [...doc.querySelectorAll('input[type=checkbox][name]')].filter(c => re.test(c.name) && c.value && c.value !== 'on').map(c => c.value);
+      const readList = async (path, what) => pageFrom(await http(path + '&_=' + Date.now(), { headers: { 'X-Requested-With': 'XMLHttpRequest' } }), what);
+      // One of the page's bulk requests. A JSON reply with ErrorMessage is the page's own error, so it is noted.
+      const bulk = async (path, what) => {
+        const a = ajaxForm({ currentComment: '' });
+        const r = await post(path, a.body, a.headers);
+        if (r.ok && /^\s*\{/.test(r.text)) {
+          try { const j = JSON.parse(r.text); if (j && j.ErrorMessage) notes.push(what + ': ' + String(j.ErrorMessage).slice(0, 160)); } catch (e) { /* not JSON: the redrawn list */ }
+        }
         return r;
       };
-      const reload = async () => { const nav = afterLoad(f, 45000); f.contentWindow.location.href = url; await nav; };
-      let b;
-      try {
-        for (let pass = 0; pass < 300; pass++) {
-          await sleep(1200);
-          b = read();
-          if (!b.all.length) break;
-          const key = b.all.map(c => c.name + ':' + c.value).sort().join(',');
-          if (key === prev) { if (++stuck >= 3) break; await sleep(1500 * stuck); }
-          else stuck = 0;
-          prev = key;
-          const w = f.contentWindow, d = f.contentDocument;
-          w.confirm = () => true; w.alert = () => {};
-          const act = async (list, tabId, fn) => {
-            if (tabId) { const t = d.getElementById(tabId); if (t) t.click(); }
-            list.forEach(c => { c.checked = true; });
-            const nav = afterLoad(f, 45000);
-            fn();
-            await nav;
+      const agendas = async () => {
+        const d = await readList('/Admin/AgendaCenter/Agenda/AgendaList' + Q + cat + '&page=1', 'Agenda list');
+        return {
+          pub: ids(d, /^cboxPublishedAgenda$/), unpub: ids(d, /^cboxUnpublishedAgenda$/),
+          bulk: (action, field, list) => bulk('/Admin/AgendaCenter/Agenda/Bulk' + action + '/' + Q + 'agendaIDs=' + list.join(',') + '&' + cat + '&page=1', action + ' agendas'),
+        };
+      };
+      agendas.notes = notes;
+      const itemState = defaults => {
+        const st = async () => {
+          const d = await readList('/Admin/AgendaCenter/Item/ItemList' + Q + cat + '&defaultItems=' + (defaults ? 'True&page=0' : 'False&page=1'), defaults ? 'Default item list' : 'Item list');
+          return {
+            pub: [], unpub: ids(d, defaults ? /^cboxDefaultItems$/ : /^cbox(?!Default)\w*Items$/),
+            bulk: (action, field, list) => bulk('/Admin/AgendaCenter/Item/BulkDelete/' + Q + 'itemIDs=' + list.join(',') + '&' + cat + '&defaultItems=' + defaults, 'Delete ' + (defaults ? 'default items' : 'items')),
           };
-          try {
-            if (b.pubA.length) await act(b.pubA, null, () => w.agendaBulkActionsEx('unpublish', id, true, false, false, 'x'));
-            else if (b.unpubA.length) await act(b.unpubA, null, () => w.agendaBulkActionsEx('delete', id, true, false, false, 'x'));
-            else if (b.items.length) await act(b.items, 'lnkItems', () => w.itemBulkActionsEx('delete', id, true));
-            else await act(b.defs, 'lnkDefaultItems', () => w.itemBulkActionsEx('delete', id, true));
-          } catch (e) {
-            if (e.fatal) throw e;
-            notes.push('the Agenda page did not finish reloading in time (' + e.message + ')');
-            if (++slow >= 4) break;
-            try { await reload(); } catch (e2) { if (e2.fatal) throw e2; }
-          }
-        }
-        if (b && b.all.length) { try { await reload(); await sleep(1200); } catch (e) { if (e.fatal) throw e; } b = read(); }
-      } finally { f.remove(); }
-      const remaining = b ? b.all.length : 0;
-      return { cleared: Math.max(seen.size - remaining, 0), remaining, why: [...new Set(notes)].slice(0, 3).join('; ') };
+        };
+        st.notes = notes;
+        return st;
+      };
+      const parts = [await clearLoop(agendas), await clearLoop(itemState(false)), await clearLoop(itemState(true))];
+      return {
+        cleared: parts.reduce((n, p) => n + p.cleared, 0),
+        remaining: parts.reduce((n, p) => n + p.remaining, 0),
+        why: [...new Set(notes)].slice(0, 3).join('; '),
+      };
     },
   };
 
@@ -862,7 +835,7 @@
         if (clearable) {
           log('  clearing contents...');
           const cr = await section.mod.clearItems(cat.id, log);
-          log('  ' + (cr.cleared ? 'removed ' + cr.cleared + ' item(s)' : 'no items found') + (cr.remaining ? ', ' + cr.remaining + ' could not be removed' : '') + (cr.why ? ' - ' + cr.why : ''));
+          log('  ' + (cr.cleared ? 'removed ' + cr.cleared + ' item(s)' : cr.remaining ? 'nothing removed' : 'no items found') + (cr.remaining ? ', ' + cr.remaining + ' could not be removed' : '') + (cr.why ? ' - ' + cr.why : ''));
           if (cr.remaining > 0) { push(it, 'not deleted', cr.remaining + ' item(s) could not be cleared' + (cr.cleared ? ' (' + cr.cleared + ' cleared)' : '') + (cr.why ? ' - ' + cr.why : '') + '. Left in place.'); continue; }
           note = cr.cleared ? 'cleared ' + cr.cleared + ' item(s), ' : 'was empty, ';
           cur = await find();
