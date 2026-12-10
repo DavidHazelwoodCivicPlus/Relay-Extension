@@ -1,4 +1,4 @@
-# WebCentral Relay - Bulk Tools (Chrome extension, v0.8.0)
+# WebCentral Relay - Bulk Tools (Chrome extension, v0.8.1)
 
 Internal CivicPlus tool for the D10 to Central migration. Bulk create and bulk destroy categories (10 modules)
 and Document Center / Public Images folders on a CivicPlus Central site, driven by one XLSX.
