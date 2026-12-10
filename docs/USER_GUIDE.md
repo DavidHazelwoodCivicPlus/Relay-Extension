@@ -92,6 +92,9 @@ Running:
 | Symptom | What to do |
 |---|---|
 | Red ! on the icon | Not an `/Admin/` page, or the tab predates the extension. Refresh the tab and click again. |
-| A category says "not deleted" | Read the detail. It still has items (for example documents inside a folder, or a facility with reservations), or a hidden item type exists that the tool does not see yet. Tell Jesse which module and category. |
+| A category says "not deleted" | Read the detail. It still has items (for example documents inside a folder, or a facility with reservations), or a hidden item type exists that the tool does not see yet. Report it with the module, the category and the log line. |
 | Create skipped a name you expected | It already exists (case and spacing ignored) or is repeated in the file. |
-| Folder import stopped partway | Reopen the same Document Center admin URL. The saved job resumes, or use Clear job. |
+| Folder import stopped partway | Reopen the same Document Center admin URL. The saved job resumes, or use Clear job. Rerunning the same file is safe: folders that exist are matched, not duplicated. |
+| Log says PAUSED: Central is asking whether you are still logged in | Click **Refresh Session** on Central's prompt yourself. The run continues by itself (it waits up to 10 minutes). Relay cannot click it for you: Chrome blocks the popup that button opens. |
+| Log says STOPPED: Signed out of Central | Sign in again and rerun the same file. Everything done before the stop is kept; finished rows are matched on the rerun. |
+| Folder names with "/" | Supported. In the workbook, **Full Path** uses "/" between levels, and **Folder Name** holds the name as it should appear (e.g. `Parks/Trails`). |

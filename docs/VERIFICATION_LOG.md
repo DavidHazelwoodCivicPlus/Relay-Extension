@@ -114,3 +114,23 @@ Category create verified live by hand on a ZZ category (created published, confi
 ## 8. Test data left on the training site
 
 All ZZ-named test items from this round were removed: Quick Links category and link, Form Center category and form, Staff Directory tree, the ZZ Facilities category and facility, and the ZZ Document Center folder.
+
+## 9. 0.8.0 fixes (2026-12-09, live on a CivicPlus training site, ZZ data only)
+
+Run from the extension in Chrome, automated through a test build (`node build.js --test`). Workbooks: `test/Relay-0.8.0-ZZ-Test.xlsx` (basic) and `test/Relay-0.8.0-ZZ-Stress.xlsx` (stress).
+
+| Area | Result | Evidence |
+|---|---|---|
+| Folder names containing "/" (e.g. `Parks/Trails`, `C/D/E`) and their children | Live | Created as single folders under the right parent; tree checked through the folder JSON endpoint |
+| Rerun of the same file (existing-folder check) | Live | All folders matched "already exists" in about 2 s, same ids, no duplicates; case and spacing ignored ("sub a" matched "Sub A") |
+| Speed | Live | About 4 s per new folder; existing folders well under 1 s with no page load |
+| Stress create | Live | Categories: 60 created, 0 failed, 30 skipped as intended (case, spacing, repeats). Folders: 84/84 rows, no errors (30-wide parent, 7-deep chain with slash names, special characters) |
+| Name repeated in the sheet under a folder created in the same run | Live: bug found, then fixed | "Child 01" was created twice. Fix: the existence check always runs. Fix built but not yet rerun live |
+| Destroy folders, one run | Live | Document Center: 44 destroyed, 0 failed (137 s). Public Images: 43 destroyed, 0 failed |
+| Destroy categories, one run, all 10 modules | Live | 80 destroyed, 0 failed (about 17 min; Agenda Center and Bids about 13-15 s each). A reread afterwards showed 0 left in every module and no ZZ folders |
+| Central "still logged in?" prompt during a run | Live: problem found, then changed | A scripted click on Refresh Session is popup-blocked and the site then shows a native alert that freezes the page. Relay now pauses and asks the user to click it; the run continued after a real click. New message not yet seen live |
+| Dry run keeps the ticked list (Live run usable straight after) | Fix built, not yet live | Before the fix the list was cleared after a Dry run |
+| Ignore a slow module read that finishes after a module switch | Fix built, not yet live | Found by reading the code |
+| Paged clearing (category with many items), signed-out mid-run | Sim / not tested live | Paged clearing simulated offline (47 items, 10 per page; 2 undeletable reported correctly) |
+
+All 0.8.0 test data (ZZ categories in 10 modules, ZZ folders in both repositories) was removed by the Destroy run above.

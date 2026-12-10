@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Relay - Bulk Create Categories and Folders
 // @namespace    civicplus.internal
-// @version      0.5.0
+// @version      0.8.0
 // @description  One XLSX, one sheet per module. Previews new vs duplicate categories, offers a Dry run, then a Live run. Covers Agenda Center, Bids, Calendar, FAQ, Facilities, Form Center, Jobs and News Flash, plus Document Center / Public Images folders (CivicPlus Bulk Folder Importer v1.1.0 logic, embedded).
 // @match        *://*/Admin/*
 // @match        *://*/admin/*
@@ -17,8 +17,9 @@
  * Layout
  *   1. ENGINE   - category module handlers, workbook parsing, planning, running. No UI. This is the
  *                 part that moves into the Chrome extension unchanged (exposed as window.RelayCategories).
- *   2. FOLDERS  - the CivicPlus Bulk Folder Importer (v1.1.0), embedded. Its folder logic and page-reload
- *                 state machine are unchanged. Integration edits are marked "RELAY EDIT" (3 of them).
+ *   2. FOLDERS  - started from the CivicPlus Bulk Folder Importer (v1.1.0). Integration edits are marked
+ *                 "RELAY EDIT" (3 of them); 0.8.0 rewrote the existence check, parent lookup and save
+ *                 confirmation (see the section 2 header).
  *   3. UI       - floating button + modal. Replaced by the extension popup later.
  *
  * Workbook rules (same idea as the AMMS import): sheets are found by NAME, in any order. A sheet that
@@ -42,11 +43,56 @@
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   const parseHtml = t => new DOMParser().parseFromString(t, 'text/html');
 
-  async function http(url, opts) {
-    const r = await fetch(url, Object.assign({ credentials: 'same-origin', redirect: 'follow' }, opts || {}));
-    const text = await r.text();
-    return { text, url: r.url, status: r.status, ok: r.ok };
+  // ---- Requests (shared block: keep identical in create.user.js and destroy.user.js) ----
+  // Every request goes through http(). A slow site, an expired session or an error page must never be read
+  // as "nothing here". So:
+  //   - each request has a time limit; reads (GET) are retried with a growing pause, writes are not;
+  //   - a request that lands on a sign-in page (or another host) throws RelayStop, which ends the whole run;
+  //   - Central's "Are you still logged in?" prompt is answered (or the user is asked to answer it) first.
+  const REQUEST_TIMEOUT_MS = 90000;
+  class RelayStop extends Error { constructor(m) { super(m); this.name = 'RelayStop'; this.fatal = true; } }
+  let netNotice = () => {}; // the open tool's log; set by the UI
+  const isSignInUrl = u => {
+    try { const x = new URL(u, location.href); return x.host !== location.host || /log-?in|sign-?in/i.test(x.pathname); }
+    catch (e) { return false; }
+  };
+  async function answerSessionPrompt() {
+    const up = () => { const m = document.getElementById('cp-session-timeout-modal'); return !!(m && m.getClientRects().length && getComputedStyle(m).visibility !== 'hidden'); };
+    if (!up()) return;
+    // Not clicked for the user: Central's "Refresh Session" opens a popup, which Chrome blocks unless a person
+    // clicks; the site then shows a native alert that freezes the page (and the run) until someone closes it.
+    netNotice('PAUSED: Central is asking whether you are still logged in. Click "Refresh Session" on the page; the run carries on by itself after that (it waits up to 10 minutes).');
+    const t0 = Date.now();
+    while (up() && Date.now() - t0 < 600000) await sleep(1000);
+    if (up()) throw new RelayStop('The "still logged in?" prompt was not answered within 10 minutes. Run stopped.');
   }
+  async function http(url, opts) {
+    opts = opts || {};
+    const tries = opts.retry || ((opts.method || 'GET').toUpperCase() === 'GET' ? 3 : 1); // retry: for read-only POSTs
+    for (let attempt = 1; ; attempt++) {
+      await answerSessionPrompt();
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), REQUEST_TIMEOUT_MS);
+      let r, text;
+      try {
+        r = await fetch(url, Object.assign({ credentials: 'same-origin', redirect: 'follow' }, opts, { signal: ctl.signal }));
+        text = await r.text();
+      } catch (e) {
+        clearTimeout(timer);
+        if (attempt < tries) { await sleep(2500 * attempt); continue; }
+        throw new Error(e.name === 'AbortError'
+          ? 'The site did not answer within ' + (REQUEST_TIMEOUT_MS / 1000) + ' s (' + url + ')' + (tries > 1 ? ' after ' + tries + ' tries' : '')
+          : 'Request failed (' + e.message + ') for ' + url + '. If the session ended, sign in again.');
+      }
+      clearTimeout(timer);
+      if (r.status === 401 || isSignInUrl(r.url)) throw new RelayStop('Signed out of Central (a request ended on ' + r.url + '). Sign in again and re-run; nothing after this point was done.');
+      if (r.status >= 500 && attempt < tries) { await sleep(2500 * attempt); continue; }
+      return { text, url: r.url, status: r.status, ok: r.ok };
+    }
+  }
+  // An HTML page that is Central's error screen rather than the page asked for.
+  const isErrorPage = doc => /an error has occurred/i.test([doc.title].concat([...doc.querySelectorAll('h1,h2,h3')].map(h => h.textContent)).join(' '));
+  // ---- end shared block ----
   const isClassic = u => /\/Admin\/Classic\.aspx/i.test(u);
 
   // Legacy (.aspx) admin pages bounce a plain fetch to Classic.aspx. A real navigation in a hidden
@@ -69,9 +115,13 @@
 
   async function getDoc(path) {
     const x = await http(path);
-    if (x.ok && !isClassic(x.url)) return { doc: parseHtml(x.text), url: x.url, close() {} };
-    if (x.status === 404) throw new Error('Module not available on this site (404)');
-    return loadFrame(path);
+    let p;
+    if (x.ok && !isClassic(x.url)) p = { doc: parseHtml(x.text), url: x.url, close() {} };
+    else if (x.status === 404) throw new Error('Module not available on this site (404)');
+    else p = await loadFrame(path);
+    if (p.url && isSignInUrl(p.url)) { p.close(); throw new RelayStop('Signed out of Central (' + path + ' opened the sign-in page). Sign in again and re-run.'); }
+    if (isErrorPage(p.doc)) { p.close(); throw new Error('The site showed "An error has occurred" for ' + path); }
+    return p;
   }
 
   const anchorNames = (doc, sel, onclickRe) =>
@@ -85,7 +135,9 @@
     return Object.assign({}, cfg, {
       async open() {
         const page = await getDoc(cfg.listPath);
-        const existing = anchorNames(page.doc, cfg.listSel);
+        // The sidebar (listSel) shows published categories only; mainNames adds the main list, which also
+        // has the unpublished ones, so an unpublished category is not created a second time.
+        const existing = [...new Set(anchorNames(page.doc, cfg.listSel).concat(cfg.mainNames ? cfg.mainNames(page.doc) : []))];
         page.close();
         const editUrl = cfg.base + '/Category/Edit/0';
         async function blankForm() {
@@ -300,6 +352,8 @@
       pathRe: /\/agendacenter/i, aliases: ['agendacenter', 'agenda'],
       listPath: '/Admin/AgendaCenter', base: '/Admin/AgendaCenter',
       listSel: 'a[id^="sideCat"]', nameField: 'Category.Name', saveQuery: '?saveAction=publish',
+      mainNames: doc => [...doc.querySelectorAll('input[name=cboxPublishedCategory], input[name=cboxUnpublishedCategory]')]
+        .map(c => { const a = (c.closest('.item') || c.parentElement).querySelector('h3 a'); return clean(a ? a.textContent : ''); }).filter(Boolean),
     }),
     legacyModule({
       id: 'bids', label: 'Bids', maxLen: null, hasDescription: true,
@@ -327,6 +381,8 @@
       pathRe: /\/facilities/i, aliases: ['facilities', 'facility'],
       listPath: '/Admin/Facilities', base: '/Admin/Facilities',
       listSel: 'a[id^="sideCat"]', nameField: 'Category.CategoryName', saveQuery: '?saveType=SavePublish',
+      mainNames: doc => [...doc.querySelectorAll('input[name=categoryBulkActionSelectOne]')]
+        .map(c => { const a = (c.closest('.item') || c.parentElement).querySelector('h3 a'); return clean(a ? a.textContent : ''); }).filter(Boolean),
     }),
     mvcModule({
       id: 'formcenter', label: 'Form Center', maxLen: null, hasDescription: false,
@@ -420,7 +476,7 @@
       const ctx = await section.mod.open();
       section.existing = ctx.existing;
       ctx.close();
-    } catch (e) { section.error = e.message; section.existing = []; }
+    } catch (e) { section.error = (e.fatal ? 'STOPPED: ' : '') + e.message; section.existing = []; }
     return classify(section);
   }
 
@@ -431,12 +487,12 @@
     const push = (it, status, detail) => results.push({ module: section.mod.label, name: it.name, status, detail: detail || '' });
     let ctx;
     try { ctx = await section.mod.open(); }
-    catch (e) { log(section.mod.label + ': cannot open module - ' + e.message); section.items.forEach(it => push(it, 'error', e.message)); return results; }
+    catch (e) { if (e.fatal) throw e; log(section.mod.label + ': cannot open module - ' + e.message); section.items.forEach(it => push(it, 'error', e.message)); return results; }
     try {
       section.existing = ctx.existing;
       classify(section);
       let reachable = true;
-      try { await ctx.probe(); } catch (e) { reachable = false; log(section.mod.label + ': Add form not reachable - ' + e.message); }
+      try { await ctx.probe(); } catch (e) { if (e.fatal) throw e; reachable = false; log(section.mod.label + ': Add form not reachable - ' + e.message); }
       log(section.mod.label + ': ' + section.counts.new + ' to create, ' + (section.counts.exists + section.counts.repeat) + ' duplicate' + (section.counts.toolong ? ', ' + section.counts.toolong + ' too long' : '') + (live ? '' : '; Add form ' + (reachable ? 'reachable' : 'NOT reachable')));
       const todo = section.items.filter(i => i.status === 'new');
       for (const it of section.items) {
@@ -450,7 +506,7 @@
         if (!live) { push(it, reachable ? 'would create' : 'blocked', reachable ? '' : 'Add form not reachable'); continue; }
         log(section.mod.label + ' ' + n + '/' + todo.length + ': ' + it.name);
         try { const id = await ctx.create(it); push(it, 'created', id ? 'ID ' + id : ''); }
-        catch (e) { push(it, 'failed', e.message); }
+        catch (e) { if (e.fatal) { e.partial = results; throw e; } push(it, 'failed', e.message); }
         await sleep(250);
       }
     } finally { ctx.close(); }
@@ -466,7 +522,10 @@
 
   // =====================================================================================
   // 2. FOLDERS - CivicPlus Bulk Folder Importer v1.1.0 (embedded)
-  //    Logic unchanged. RELAY EDIT markers show the only places it differs from the original:
+  //    0.8.0 changes to the original logic: existence checks and save confirmation read the folder tree's
+  //    JSON endpoint (no tree scraping, no extra page loads); a name repeated in the sheet matches its
+  //    first copy; the parent is the Full Path minus the Folder Name, so names may contain "/"; saved state
+  //    is flushed before every page change. RELAY EDIT markers show the integration changes:
   //      (1) the upload/"Start Import" screen is gone (the popup below replaces it) and the file-reading
   //          part of onStartClicked is split into parseSheets / detectRoots / buildJob;
   //      (2) a saved job now records its site host and is never resumed on a different host;
@@ -527,10 +586,34 @@
       return bytes.buffer;
     }
 
-    function computeParentPath(fullPath) {
+    // RELAY FIX: a folder name can itself contain "/" ("Parks/Trails"), so the parent is the Full Path minus
+    // "/" + Folder Name, not everything before the last slash. The last-slash rule is only the fallback for a
+    // row whose Full Path does not end with its Folder Name.
+    function computeParentPath(row) {
+      const fullPath = row.fullPath, name = row.folderName;
+      if (name && fullPath.length > name.length && fullPath.endsWith('/' + name)) return fullPath.slice(0, fullPath.length - name.length - 1);
       const idx = fullPath.lastIndexOf('/');
       return idx === -1 ? fullPath : fullPath.slice(0, idx);
     }
+
+    // RELAY FIX: existing folders are read from the folder tree's own JSON endpoint (the one Bulk Destroy
+    // uses) instead of scrolling the on-screen tree, which only draws the rows in view and missed folders.
+    // Returns the direct children of a folder: [{ id, name }].
+    async function folderChildren(parentId, loadSource) {
+      const r = await http('/admin/DocumentCenter/Folder/_AjaxLoadingReact?type=0', {
+        method: 'POST', retry: 3,
+        headers: { 'X-Requested-With': 'XMLHttpRequest', 'Content-Type': 'application/json; charset=UTF-8' },
+        body: JSON.stringify({ value: String(parentId), expandTree: false, loadSource, selectedFolder: Number(parentId) || 1 }),
+      });
+      if (!r.ok) throw new Error('Folder tree request failed (HTTP ' + r.status + ')');
+      let j; try { j = JSON.parse(r.text); } catch (e) { throw new Error('Folder tree returned an unexpected response'); }
+      return (j.Data || []).map(d => ({ id: String(d.Value), name: clean(d.Text) }));
+    }
+    const sameName = (a, b) => norm(a) === norm(b);
+
+    // Storage writes in the extension are asynchronous: wait for them before the page unloads, or the next
+    // page can resume from an older step.
+    async function flush() { if (typeof GM_flush === 'function') await GM_flush(); }
 
     // ---------- page DOM helpers ----------
 
@@ -551,9 +634,6 @@
       const m = location.pathname.match(/Folder\/(?:Index|Add)\/(\d+)/);
       return m ? parseInt(m[1], 10) : null;
     }
-    function isOnAddPage() {
-      return /Folder\/Add\//.test(location.pathname);
-    }
     function isOnIndexPage() {
       return /Folder\/Index\//.test(location.pathname);
     }
@@ -565,133 +645,8 @@
       return document.getElementById('a_viewDocs');
     }
 
-    function countIndent(rowEl) {
-      return rowEl.querySelectorAll('.ant-tree-indent-unit').length;
-    }
-
     async function waitForTreeReady() {
       return waitFor(() => document.querySelector('.ant-tree-treenode') && getAddFolderButton());
-    }
-
-    function getSelectedTreeNodeRow() {
-      const selected =
-        document.querySelector('.ant-tree-node-selected') ||
-        document.querySelector('.ant-tree-treenode-selected .ant-tree-node-content-wrapper');
-      return selected ? selected.closest('.ant-tree-treenode') : null;
-    }
-
-    // Ant Design's Tree virtualizes rendering on large lists: only the rows
-    // currently scrolled into view actually exist in the DOM. A parent with
-    // many existing children can have most of them unmounted, so a single
-    // querySelectorAll pass can walk right past a match. Find the actual
-    // scrolling ancestor so we can page through the whole subtree.
-    function getTreeScrollContainer(anyRowEl) {
-      let el = anyRowEl;
-      while (el && el !== document.body) {
-        if (el.scrollHeight > el.clientHeight + 2 && /ant-tree/.test(el.className || '')) {
-          return el;
-        }
-        el = el.parentElement;
-      }
-      return document.querySelector('.ant-tree-list-holder') || null;
-    }
-
-    function rowHeight(rowEl) {
-      return rowEl.getBoundingClientRect().height || 28;
-    }
-
-    // Scan whatever rows are currently mounted for a direct child of
-    // `parentIndent` matching `name`. Returns { matchWrapper } | { pastSubtree } | null
-    function scanMountedRowsForChild(parentIndent, name) {
-      const rows = Array.from(document.querySelectorAll('.ant-tree-treenode'));
-      for (const row of rows) {
-        const indent = countIndent(row);
-        if (indent !== parentIndent + 1) continue;
-        const wrapper = row.querySelector('.ant-tree-node-content-wrapper');
-        const text = (wrapper ? wrapper.textContent : '').trim();
-        if (text === name) return { matchWrapper: wrapper };
-      }
-      return null;
-    }
-
-    // Page through the parent's full subtree (scrolling the virtualized list
-    // as needed) looking for a direct child named `name`. Assumes the parent
-    // node is already expanded and its row is currently on screen.
-    async function findChildAcrossVirtualizedTree(parentRow, parentIndent, name) {
-      // Quick check before we start scrolling at all.
-      let found = scanMountedRowsForChild(parentIndent, name);
-      if (found) return found;
-
-      const container = getTreeScrollContainer(parentRow);
-      if (!container) return null; // nothing scrollable -- what's mounted is everything
-
-      const step = Math.max(rowHeight(parentRow) * 8, 200);
-      const maxScrollTop = container.scrollHeight - container.clientHeight;
-      let lastScrollTop = -1;
-
-      while (container.scrollTop < maxScrollTop) {
-        container.scrollTop = Math.min(container.scrollTop + step, maxScrollTop);
-        if (container.scrollTop === lastScrollTop) break; // can't scroll further
-        lastScrollTop = container.scrollTop;
-        await sleep(180); // let the virtual list re-render this window
-
-        found = scanMountedRowsForChild(parentIndent, name);
-        if (found) return found;
-
-        // Stop once we've scrolled past the parent's entire subtree, i.e. every
-        // currently-mounted row is back at or above the parent's own depth.
-        const mountedIndents = Array.from(document.querySelectorAll('.ant-tree-treenode')).map(countIndent);
-        const stillInsideSubtree = mountedIndents.some((ind) => ind > parentIndent);
-        if (!stillInsideSubtree) break;
-      }
-      return null;
-    }
-
-    // Given we are on Folder/Index/{parentId}, look for a direct child folder
-    // named `name`. Returns its folder id if found, else null.
-    async function findChildIdByName(parentId, name) {
-      await waitForTreeReady();
-
-      // Verify the selected node really is parentId before trusting anything
-      // scanned relative to it -- never scan children of the wrong node.
-      let currentAddParent = extractIdFromHref(getAddFolderHref());
-      if (currentAddParent !== parentId) {
-        await sleep(700); // give the SPA a moment to settle, then re-check once
-        currentAddParent = extractIdFromHref(getAddFolderHref());
-      }
-      if (currentAddParent !== parentId) {
-        return { error: `selected-node-mismatch (expected ${parentId}, saw ${currentAddParent})` };
-      }
-
-      const parentRow = getSelectedTreeNodeRow();
-      if (!parentRow) return { error: 'no-selected-node' };
-
-      const parentIndent = countIndent(parentRow);
-      const switcher = parentRow.querySelector('.ant-tree-switcher');
-      const isLeaf = switcher && switcher.className.includes('noop');
-
-      if (isLeaf) return { id: null };
-
-      if (switcher && switcher.className.includes('close')) {
-        const baselineCount = document.querySelectorAll('.ant-tree-treenode').length;
-        switcher.click();
-        // Poll for the child rows to actually mount instead of guessing a fixed
-        // delay -- lazy-loaded subtrees on a busy live site can take longer
-        // than a training-site sandbox ever showed us.
-        await waitFor(() => document.querySelectorAll('.ant-tree-treenode').length > baselineCount, 4000, 150);
-        await sleep(150); // let layout settle before we start measuring scroll
-      }
-
-      const parentRowNow = getSelectedTreeNodeRow() || parentRow;
-      const result = await findChildAcrossVirtualizedTree(parentRowNow, parentIndent, name);
-      if (result && result.matchWrapper) {
-        result.matchWrapper.click();
-        await sleep(600);
-        const href = getAddFolderHref();
-        const id = extractIdFromHref(href);
-        return { id };
-      }
-      return { id: null };
     }
 
     function fillNameField(name) {
@@ -714,7 +669,8 @@
       return false;
     }
 
-    function navigateTo(path) {
+    async function navigateTo(path) {
+      await flush();
       window.location.href = window.location.origin + path;
     }
 
@@ -892,7 +848,7 @@
       document.getElementById('bfi-clear-foreign').onclick = async () => {
         if (await customConfirm('Clear the saved folder job for ' + job.host + '?')) {
           clearJob();
-          location.reload();
+          await flush(); location.reload();
         }
       };
     }
@@ -946,7 +902,7 @@
         document.getElementById('bfi-reset').onclick = async () => {
           if (await customConfirm('Clear this completed job and start a new import?')) {
             clearJob();
-            location.reload();
+            await flush(); location.reload();
           }
         };
       } else if (job.status === 'stopped') {
@@ -964,7 +920,7 @@
         document.getElementById('bfi-reset').onclick = async () => {
           if (await customConfirm('Clear this stopped job?')) {
             clearJob();
-            location.reload();
+            await flush(); location.reload();
           }
         };
       } else {
@@ -980,7 +936,7 @@
           if (await customConfirm('Stop the import? Progress so far will be kept, but the run will halt.')) {
             job.status = 'stopped';
             saveJob(job);
-            location.reload();
+            await flush(); location.reload();
           }
         };
       }
@@ -1001,6 +957,14 @@
         const imgsRows = imgsSheetName ? sheetToRows(workbook.Sheets[imgsSheetName], 'imgs') : [];
         docsRows.sort((a, b) => a.depth - b.depth);
         imgsRows.sort((a, b) => a.depth - b.depth);
+        // RELAY FIX: the first row (lowest depth) stands for the root folder and is never created, so it
+        // must really be the root ("Home"); otherwise a real folder would be skipped and its children
+        // created at the top level.
+        for (const [rows, sheet] of [[docsRows, docsSheetName], [imgsRows, imgsSheetName]]) {
+          if (rows.length && rows[0].fullPath.includes('/')) {
+            throw new Error(`Sheet "${sheet}" has no root row: the shallowest row is "${rows[0].fullPath}". Add the root row ("Home", depth 1) and check the Depth Level column.`);
+          }
+        }
         return { docsSheetName, imgsSheetName, docsRows, imgsRows };
       } catch (e) {
         return { docsSheetName, imgsSheetName, docsRows: [], imgsRows: [], error: e.message };
@@ -1073,6 +1037,7 @@
         originalFileName: fileName,
         originalB64: arrayBufferToBase64(buf),
         pending: null,
+        newIds: [],
         status: 'awaiting_confirmation',
         host: location.host, // RELAY EDIT (2)
         log: [],
@@ -1105,7 +1070,7 @@
     async function onCancelStartClicked() {
       if (await customConfirm('Discard this parsed workbook and cancel?')) {
         clearJob();
-        location.reload();
+        await flush(); location.reload();
       }
     }
 
@@ -1117,7 +1082,7 @@
 
     function resolveParentId(job, row) {
       const map = row.module === 'docs' ? job.docsMap : job.imgsMap;
-      const parentPath = computeParentPath(row.fullPath);
+      const parentPath = computeParentPath(row);
       return map[parentPath] ?? null;
     }
 
@@ -1132,155 +1097,168 @@
       }
     }
 
-    async function ensureCorrectTab(job, row) {
-      // Navigating straight to Folder/Index/{id} reliably shows the right module's
-      // tab/tree on its own (confirmed: Index/{docsId} always shows Document Center
-      // active+expanded to that node, Index/{imagesId} always shows Public Images).
-      // This is just a defensive double-check in case that ever isn't true.
-      await waitForTreeReady();
-      const wantImages = row.module === 'imgs';
-      const imagesLink = getImagesTabLink();
-      const docsLink = getDocsTabLink();
-      const imagesActive = imagesLink && imagesLink.classList.contains('active');
-      if (wantImages && imagesLink && !imagesActive) {
-        imagesLink.click();
-        await sleep(500);
-        await waitForTreeReady();
-      } else if (!wantImages && docsLink && imagesActive) {
-        docsLink.click();
-        await sleep(500);
-        await waitForTreeReady();
-      }
+    // One existence check per row, through the folder tree's JSON endpoint (no page load). Always checked,
+    // even under a folder this run just created: a name repeated in the sheet must match the first copy.
+    async function existingChild(job, row, parentId) {
+      const kids = await folderChildren(parentId, row.module === 'imgs' ? 4 : 0);
+      const hits = kids.filter((k) => sameName(k.name, row.folderName));
+      return hits.length ? { id: hits[0].id, count: hits.length } : null;
+    }
+
+    // Signed out (or the "still logged in?" prompt went unanswered): the job stays saved as running, so it
+    // carries on by itself when a Document Center admin page is opened again after signing in.
+    function pauseForSignIn(job, e) {
+      log(job, `PAUSED: ${e.message} Sign in, then open /Admin/DocumentCenter to continue.`);
+      saveJob(job);
+      renderPanel(job);
     }
 
     async function run() {
-      const job = loadJob();
-      if (!job) return;
-      if (job.status === 'stopped' || job.status === 'done' || job.status === 'awaiting_confirmation') {
-        // Nothing to do: either finished, halted, or still waiting on the
-        // user's explicit "Confirm and Start" click.
-        renderPanel(job);
-        return;
-      }
-
-      renderPanel(job);
-
-      const state = job.pending;
-
-      if (!state) {
-        const idx = findNextRowIndex(job);
-        if (idx === -1) {
-          job.status = 'done';
-          log(job, 'All rows processed.');
-          saveJob(job);
+      // Rows that need no page load (existing folders, errors) are handled in this loop; the loop only
+      // leaves the page to open the Add Folder form.
+      for (;;) {
+        const job = loadJob();
+        if (!job) return;
+        if (job.status === 'stopped' || job.status === 'done' || job.status === 'awaiting_confirmation') {
           renderPanel(job);
           return;
         }
-        const row = job.rows[idx];
-        if (row.status === 'root') {
-          // shouldn't hit here since root rows are pre-marked, but guard anyway
-          saveJob(job);
-          await run();
-          return;
-        }
-        const parentId = resolveParentId(job, row);
-        if (parentId == null) {
-          recordResult(job, idx, 'error', null, 'Parent folder id not resolved yet (out-of-order row).');
-          log(job, `ERROR row ${idx} (${row.fullPath}): parent not resolved.`);
-          saveJob(job);
-          await run();
-          return;
-        }
-        job.pending = { step: 'check_exists', rowIndex: idx, parentId };
-        log(job, `Checking if "${row.folderName}" already exists under parent ${parentId}...`);
-        saveJob(job);
-        const loadSource = row.module === 'imgs' ? 4 : 0;
-        navigateTo(`/Admin/DocumentCenter/Folder/Index/${parentId}?renderMode=0&loadSource=${loadSource}`);
-        return;
-      }
+        renderPanel(job);
+        let state = job.pending;
+        if (state && state.step === 'check_exists') { job.pending = state = null; } // job saved by an older build
 
-      if (state.step === 'check_exists') {
-        const row = job.rows[state.rowIndex];
-        await ensureCorrectTab(job, row);
-        const result = await findChildIdByName(state.parentId, row.folderName);
-        if (result && result.id) {
-          recordResult(job, state.rowIndex, 'exists', result.id, 'Matched existing folder.');
-          log(job, `"${row.folderName}" already exists (id=${result.id}). Skipping creation.`);
-          job.pending = null;
-          saveJob(job);
-          await run();
-          return;
-        }
-        if (result && result.error) {
-          row.retries = (row.retries || 0) + 1;
-          if (row.retries > MAX_ROW_RETRIES) {
-            recordResult(job, state.rowIndex, 'error', null, `Could not read tree (${result.error}).`);
-            log(job, `ERROR "${row.folderName}": ${result.error}, giving up after ${row.retries} tries.`);
-            job.pending = null;
+        if (!state) {
+          const idx = findNextRowIndex(job);
+          if (idx === -1) {
+            job.status = 'done';
+            log(job, 'All rows processed.');
             saveJob(job);
-            await run();
+            renderPanel(job);
             return;
           }
-          log(job, `Retrying tree read for "${row.folderName}" (attempt ${row.retries})...`);
+          const row = job.rows[idx];
+          const parentId = resolveParentId(job, row);
+          if (parentId == null) {
+            const pp = computeParentPath(row);
+            const parentRow = job.rows.find((r) => r.module === row.module && r.fullPath === pp);
+            const why = parentRow ? `parent folder "${pp}" was not created (${parentRow.status}${parentRow.note ? ': ' + parentRow.note : ''})` : `no row for the parent folder "${pp}" in the sheet`;
+            recordResult(job, idx, 'error', null, `Skipped: ${why}.`);
+            log(job, `ERROR "${row.fullPath}": ${why}.`);
+            saveJob(job);
+            continue;
+          }
+          let found;
+          try {
+            found = await existingChild(job, row, parentId);
+          } catch (e) {
+            if (e.fatal) { pauseForSignIn(job, e); return; }
+            row.retries = (row.retries || 0) + 1;
+            if (row.retries > MAX_ROW_RETRIES) {
+              recordResult(job, idx, 'error', null, `Could not read the folder tree (${e.message}).`);
+              log(job, `ERROR "${row.folderName}": could not read the folder tree, giving up (${e.message}).`);
+            } else {
+              log(job, `Folder tree read failed for "${row.folderName}" (${e.message}); retrying...`);
+              await sleep(3000 * row.retries);
+            }
+            saveJob(job);
+            continue;
+          }
+          if (found) {
+            recordResult(job, idx, 'exists', found.id, found.count > 1 ? `Matched existing folder (${found.count} folders share this name here; used the first).` : 'Matched existing folder.');
+            log(job, `"${row.folderName}" already exists (id=${found.id}). Skipping creation.`);
+            saveJob(job);
+            continue;
+          }
+          job.pending = { step: 'awaiting_create', rowIndex: idx, parentId };
+          log(job, `Creating "${row.folderName}" under parent ${parentId}...`);
           saveJob(job);
-          navigateTo(location.pathname + location.search);
+          await navigateTo(`/Admin/DocumentCenter/Folder/Add/${parentId}?renderMode=0&loadSource=${row.module === 'imgs' ? 4 : 0}`);
           return;
         }
-        // not found -> create it
-        job.pending = { step: 'awaiting_create', rowIndex: state.rowIndex, parentId: state.parentId };
-        log(job, `"${row.folderName}" not found. Creating under parent ${state.parentId}...`);
-        saveJob(job);
-        const loadSource = row.module === 'imgs' ? 4 : 0;
-        navigateTo(`/Admin/DocumentCenter/Folder/Add/${state.parentId}?renderMode=0&loadSource=${loadSource}`);
-        return;
-      }
 
-      if (state.step === 'awaiting_create') {
-        const row = job.rows[state.rowIndex];
-        const ready = await waitFor(() => document.querySelector('input[name="txtTitle"]'));
-        if (!ready) {
-          row.retries = (row.retries || 0) + 1;
-          if (row.retries > MAX_ROW_RETRIES) {
-            recordResult(job, state.rowIndex, 'error', null, 'Add Folder form never appeared.');
-            log(job, `ERROR "${row.folderName}": Add Folder form never appeared.`);
-            job.pending = null;
+        if (state.step === 'awaiting_create') {
+          const row = job.rows[state.rowIndex];
+          const ready = await waitFor(() => document.querySelector('input[name="txtTitle"]'));
+          if (!ready) {
+            row.retries = (row.retries || 0) + 1;
+            if (row.retries > MAX_ROW_RETRIES) {
+              recordResult(job, state.rowIndex, 'error', null, 'Add Folder form never appeared.');
+              log(job, `ERROR "${row.folderName}": Add Folder form never appeared.`);
+              job.pending = null;
+              saveJob(job);
+              continue;
+            }
             saveJob(job);
-            await run();
+            await navigateTo(location.pathname + location.search);
             return;
           }
+          fillNameField(row.folderName);
+          job.pending = { step: 'awaiting_create_result', rowIndex: state.rowIndex, parentId: state.parentId };
           saveJob(job);
-          navigateTo(location.pathname + location.search);
+          await flush();
+          await sleep(300);
+          if (!clickSaveAndPublish()) {
+            recordResult(job, state.rowIndex, 'error', null, 'Save and Publish button not found.');
+            job.pending = null;
+            saveJob(job);
+            continue;
+          }
           return;
         }
-        fillNameField(row.folderName);
-        job.pending = { step: 'awaiting_create_result', rowIndex: state.rowIndex };
-        saveJob(job);
-        await sleep(300);
-        const clicked = clickSaveAndPublish();
-        if (!clicked) {
-          recordResult(job, state.rowIndex, 'error', null, 'Save and Publish button not found.');
+
+        if (state.step === 'awaiting_create_result') {
+          // Confirm in the folder tree rather than trusting the page we landed on: a slow save can land
+          // somewhere unexpected and still have created the folder, and retrying would make a duplicate.
+          const row = job.rows[state.rowIndex];
+          const urlId = isOnIndexPage() ? parseIdFromCurrentUrl() : null;
+          let found = null, err = '';
+          for (let i = 0; i < 3 && !found; i++) {
+            try {
+              const kids = await folderChildren(state.parentId, row.module === 'imgs' ? 4 : 0);
+              found = kids.find((k) => urlId && k.id === String(urlId)) || kids.find((k) => sameName(k.name, row.folderName)) || null;
+            } catch (e) {
+              if (e.fatal) { pauseForSignIn(job, e); return; }
+              err = e.message;
+            }
+            if (!found) await sleep(1500 * (i + 1));
+          }
+          if (found) {
+            recordResult(job, state.rowIndex, 'created', found.id, 'Created new folder.');
+            (job.newIds = job.newIds || []).push(String(found.id));
+            log(job, `Created "${row.folderName}" (id=${found.id}).`);
+          } else {
+            recordResult(job, state.rowIndex, 'error', null, `Saved, but no folder named "${row.folderName}" appeared under parent ${state.parentId} (page: ${location.pathname}${err ? '; ' + err : ''}).`);
+            log(job, `ERROR "${row.folderName}": not found under parent ${state.parentId} after saving.`);
+          }
           job.pending = null;
           saveJob(job);
-          await run();
+          continue;
         }
         return;
       }
+    }
 
-      if (state.step === 'awaiting_create_result') {
-        const row = job.rows[state.rowIndex];
-        const newId = parseIdFromCurrentUrl();
-        if (newId && isOnIndexPage()) {
-          recordResult(job, state.rowIndex, 'created', newId, 'Created new folder.');
-          log(job, `Created "${row.folderName}" (id=${newId}).`);
-        } else {
-          recordResult(job, state.rowIndex, 'error', null, `Unexpected page after save: ${location.pathname}`);
-          log(job, `ERROR "${row.folderName}": unexpected page after save (${location.pathname}).`);
+    // Dry run: how many folder rows already exist and how many would be created, read from the folder tree
+    // (one request per parent folder). Nothing is created.
+    async function preview(parsed, roots) {
+      const out = { create: 0, exists: 0, repeat: 0, errors: [] };
+      const sets = [[parsed.docsRows, roots.docsRootId, 0, 'Document Center'], [parsed.imgsRows, roots.imgsRootId, 4, 'Public Images']];
+      for (const [rows, rootId, loadSource, label] of sets) {
+        if (!rows.length) continue;
+        const ids = new Map([[rows[0].fullPath, String(rootId)]]); // path -> id, or null when it will be new
+        const kidsOf = new Map();
+        for (const row of rows.slice(1)) {
+          if (ids.has(row.fullPath)) { out.repeat++; continue; }
+          const pp = computeParentPath(row);
+          if (!ids.has(pp)) { out.errors.push(label + ': "' + row.fullPath + '" has no row for its parent "' + pp + '"'); continue; }
+          const pid = ids.get(pp);
+          if (pid === null) { out.create++; ids.set(row.fullPath, null); continue; }
+          if (!kidsOf.has(pid)) kidsOf.set(pid, await folderChildren(pid, loadSource));
+          const hit = kidsOf.get(pid).find((k) => sameName(k.name, row.folderName));
+          if (hit) { out.exists++; ids.set(row.fullPath, hit.id); } else { out.create++; ids.set(row.fullPath, null); }
         }
-        job.pending = null;
-        saveJob(job);
-        await run();
-        return;
       }
+      return out;
     }
 
     // ---------- entry point ----------
@@ -1299,7 +1277,7 @@
       }
     }
 
-    return { parseSheets, detectRoots, buildJob, startJob, main, onDocumentCenter, hasJob: () => !!loadJob() };
+    return { parseSheets, detectRoots, buildJob, startJob, preview, main, onDocumentCenter, hasJob: () => !!loadJob() };
   })();
 
   // =====================================================================================
@@ -1310,6 +1288,24 @@
     if (props) Object.entries(props).forEach(([k, v]) => k === 'style' ? (e.style.cssText = v) : (e[k] = v));
     kids.forEach(k => k != null && e.append(k));
     return e;
+  }
+
+  // In-page confirmation (instead of the browser's confirm/prompt, which freeze the page and any automation).
+  // requireText: the user must type this exact word to continue.
+  function askInPage(message, requireText) {
+    return new Promise(resolve => {
+      const ov = el('div', { style: 'position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:100002;display:flex;align-items:center;justify-content:center' });
+      const bx = el('div', { style: 'background:#fff;color:#222;padding:18px;border-radius:6px;width:480px;max-width:92vw;max-height:80vh;overflow:auto;font:14px Arial,sans-serif' });
+      const txt = el('div', { style: 'white-space:pre-wrap;margin-bottom:12px', textContent: message });
+      const inp = requireText ? el('input', { type: 'text', placeholder: 'Type ' + requireText, style: 'width:100%;box-sizing:border-box;margin-bottom:10px', 'aria-label': 'Type ' + requireText + ' to continue' }) : null;
+      const ok = el('button', { type: 'button', textContent: requireText ? 'Run' : 'OK', disabled: !!requireText, style: 'background:#b3261e;color:#fff;border:0;padding:5px 14px;border-radius:3px;cursor:pointer' });
+      const no = el('button', { type: 'button', textContent: 'Cancel', style: 'margin-left:8px;padding:5px 12px' });
+      const done = v => { ov.remove(); resolve(v); };
+      if (inp) inp.oninput = () => { ok.disabled = inp.value !== requireText; };
+      ok.onclick = () => done(true); no.onclick = () => done(false);
+      bx.append(txt, inp, el('div', {}, ok, no)); ov.append(bx); document.body.append(ov);
+      (inp || ok).focus();
+    });
   }
   const BADGE = { new: '#1b7f3b', exists: '#777', repeat: '#777', toolong: '#b3261e' };
   const LABEL = { new: 'NEW', exists: 'EXISTS - skip', repeat: 'REPEAT - skip', toolong: 'TOO LONG' };
@@ -1401,7 +1397,7 @@
         else if (!Folders.onDocumentCenter()) card.append(el('div', { style: 'color:#b36b00', textContent: 'Folders can only run from a Document Center admin page. Open /Admin/DocumentCenter and choose this file again to include them.' }));
         else if (f.ready) card.append(el('div', { style: 'color:#1b7f3b', textContent: 'Root folder IDs found: Document Center ' + f.roots.docsRootId + ', Public Images ' + f.roots.imgsRootId + '.' }));
         else card.append(el('div', { style: 'color:#777', textContent: 'Detecting root folders...' }));
-        card.append(el('div', { style: 'color:#777;margin-top:4px', textContent: 'Folders run after categories. The page reloads repeatedly during a folder run; that is expected. Existing folders are detected and reused. A Dry run does not check for existing folders.' }));
+        card.append(el('div', { style: 'color:#777;margin-top:4px', textContent: 'Folders run after categories. The page reloads repeatedly during a folder run; that is expected. Existing folders (same name under the same parent, case and spacing ignored) are reused, not duplicated. A Dry run lists how many exist.' }));
       }
       folderEl.append(card);
     }
@@ -1452,15 +1448,28 @@
         const msg = 'LIVE RUN on ' + location.host + '\n\nCreate up to ' + n + ' categories across ' + inc.length + ' module(s)'
           + (fr ? ' and then ' + fr + ' folder row(s)' : '') + '? This publishes them.'
           + (fr ? '\n\nThe folder run reloads this page repeatedly and keeps going unattended.' : '');
-        if (!confirm(msg)) return;
+        if (!(await askInPage(msg))) return;
       }
       busy = true; refreshSummary(); results = []; logEl.textContent = ''; dlBtn.disabled = true;
+      netNotice = log;
       log((live ? 'LIVE RUN' : 'DRY RUN') + ' on ' + location.host);
-      for (const s of inc) results.push(...await runSection(s, live, log));
-      const c = k => results.filter(r => r.status === k).length;
-      if (inc.length) log('\nCategories done. ' + (live ? 'Created ' + c('created') + ', failed ' + c('failed') : 'Would create ' + c('would create') + ', blocked ' + c('blocked')) + ', skipped ' + c('skipped') + '.');
-      if (runFolders && !live) log('\nFolders: ' + fr + ' row(s) would be processed (root IDs ' + plan.folders.roots.docsRootId + ' / ' + plan.folders.roots.imgsRootId + '). A Dry run does not check for existing folders.');
+      let stopped = false;
+      try {
+        for (const s of inc) results.push(...await runSection(s, live, log));
+        const c = k => results.filter(r => r.status === k).length;
+        if (inc.length) log('\nCategories done. ' + (live ? 'Created ' + c('created') + ', failed ' + c('failed') : 'Would create ' + c('would create') + ', blocked ' + c('blocked')) + ', skipped ' + c('skipped') + '.');
+        if (runFolders && !live) {
+          log('\nFolders: checking what already exists...');
+          const p = await Folders.preview(plan.folders.parsed, plan.folders.roots);
+          log('Folders: ' + p.create + ' would be created, ' + p.exists + ' already exist' + (p.repeat ? ', ' + p.repeat + ' repeated in the sheet' : '') + (p.errors.length ? ', ' + p.errors.length + ' problem(s):\n  ' + p.errors.slice(0, 20).join('\n  ') : '') + '.');
+        }
+      } catch (e) {
+        stopped = true;
+        if (e.partial) results.push(...e.partial);
+        log('\nSTOPPED: ' + e.message);
+      }
       busy = false; dlBtn.disabled = !results.length; renderAll();
+      if (stopped) return;
       if (live && runFolders) {
         // The folder run navigates away, which would lose the category results, so save them first.
         if (results.length) downloadText('relay-category-results.csv', toCsv(results));

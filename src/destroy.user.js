@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Relay - Bulk Destroy (All Modules)
 // @namespace    civicplus.internal
-// @version      0.7.0
+// @version      0.8.0
 // @description  Destroy counterpart to the bulk category creator. One XLSX, one sheet per module, same sheet names and "Name" column. For each listed category: clears everything inside it, unpublishes it, then deletes it. Dry run first, then a typed-confirmation Live run.
 // @match        *://*/Admin/*
 // @match        *://*/admin/*
@@ -45,11 +45,56 @@
   const parseHtml = t => new DOMParser().parseFromString(t, 'text/html');
   const Q = '?';
 
-  async function http(url, opts) {
-    const r = await fetch(url, Object.assign({ credentials: 'same-origin', redirect: 'follow' }, opts || {}));
-    const text = await r.text();
-    return { text, url: r.url, status: r.status, ok: r.ok };
+  // ---- Requests (shared block: keep identical in create.user.js and destroy.user.js) ----
+  // Every request goes through http(). A slow site, an expired session or an error page must never be read
+  // as "nothing here". So:
+  //   - each request has a time limit; reads (GET) are retried with a growing pause, writes are not;
+  //   - a request that lands on a sign-in page (or another host) throws RelayStop, which ends the whole run;
+  //   - Central's "Are you still logged in?" prompt is answered (or the user is asked to answer it) first.
+  const REQUEST_TIMEOUT_MS = 90000;
+  class RelayStop extends Error { constructor(m) { super(m); this.name = 'RelayStop'; this.fatal = true; } }
+  let netNotice = () => {}; // the open tool's log; set by the UI
+  const isSignInUrl = u => {
+    try { const x = new URL(u, location.href); return x.host !== location.host || /log-?in|sign-?in/i.test(x.pathname); }
+    catch (e) { return false; }
+  };
+  async function answerSessionPrompt() {
+    const up = () => { const m = document.getElementById('cp-session-timeout-modal'); return !!(m && m.getClientRects().length && getComputedStyle(m).visibility !== 'hidden'); };
+    if (!up()) return;
+    // Not clicked for the user: Central's "Refresh Session" opens a popup, which Chrome blocks unless a person
+    // clicks; the site then shows a native alert that freezes the page (and the run) until someone closes it.
+    netNotice('PAUSED: Central is asking whether you are still logged in. Click "Refresh Session" on the page; the run carries on by itself after that (it waits up to 10 minutes).');
+    const t0 = Date.now();
+    while (up() && Date.now() - t0 < 600000) await sleep(1000);
+    if (up()) throw new RelayStop('The "still logged in?" prompt was not answered within 10 minutes. Run stopped.');
   }
+  async function http(url, opts) {
+    opts = opts || {};
+    const tries = opts.retry || ((opts.method || 'GET').toUpperCase() === 'GET' ? 3 : 1); // retry: for read-only POSTs
+    for (let attempt = 1; ; attempt++) {
+      await answerSessionPrompt();
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), REQUEST_TIMEOUT_MS);
+      let r, text;
+      try {
+        r = await fetch(url, Object.assign({ credentials: 'same-origin', redirect: 'follow' }, opts, { signal: ctl.signal }));
+        text = await r.text();
+      } catch (e) {
+        clearTimeout(timer);
+        if (attempt < tries) { await sleep(2500 * attempt); continue; }
+        throw new Error(e.name === 'AbortError'
+          ? 'The site did not answer within ' + (REQUEST_TIMEOUT_MS / 1000) + ' s (' + url + ')' + (tries > 1 ? ' after ' + tries + ' tries' : '')
+          : 'Request failed (' + e.message + ') for ' + url + '. If the session ended, sign in again.');
+      }
+      clearTimeout(timer);
+      if (r.status === 401 || isSignInUrl(r.url)) throw new RelayStop('Signed out of Central (a request ended on ' + r.url + '). Sign in again and re-run; nothing after this point was done.');
+      if (r.status >= 500 && attempt < tries) { await sleep(2500 * attempt); continue; }
+      return { text, url: r.url, status: r.status, ok: r.ok };
+    }
+  }
+  // An HTML page that is Central's error screen rather than the page asked for.
+  const isErrorPage = doc => /an error has occurred/i.test([doc.title].concat([...doc.querySelectorAll('h1,h2,h3')].map(h => h.textContent)).join(' '));
+  // ---- end shared block ----
   const isClassic = u => /\/Admin\/Classic\.aspx/i.test(u);
 
   // Legacy (.aspx) pages bounce a plain fetch to Classic.aspx; a real navigation in a hidden frame does not.
@@ -62,17 +107,36 @@
         clearTimeout(timer);
         let doc;
         try { doc = f.contentDocument; } catch (e) { f.remove(); return reject(e); }
-        resolve({ doc, close: () => f.remove() });
+        resolve({ doc, url: f.contentWindow.location.href, close: () => f.remove() });
       };
       f.src = path;
       document.body.append(f);
     });
   }
+  // Any page read here must be the page asked for: a sign-in page stops the run, an error page throws.
+  // (Otherwise "no rows found" on the wrong page would read as "already gone" / "destroyed".)
   async function getDoc(path) {
     const x = await http(path);
-    if (x.ok && !isClassic(x.url)) return { doc: parseHtml(x.text), close() {} };
-    if (x.status === 404) throw new Error('Module not available on this site (404)');
-    return loadFrame(path);
+    let p;
+    if (x.ok && !isClassic(x.url)) p = { doc: parseHtml(x.text), url: x.url, close() {} };
+    else if (x.status === 404) throw new Error('Module not available on this site (404)');
+    else p = await loadFrame(path);
+    if (p.url && isSignInUrl(p.url)) { p.close(); throw new RelayStop('Signed out of Central (' + path + ' opened the sign-in page). Sign in again and re-run.'); }
+    if (isErrorPage(p.doc)) { p.close(); throw new Error('The site showed "An error has occurred" for ' + path); }
+    return p;
+  }
+  // A page fetched for its HTML (not through getDoc) gets the same checks.
+  function pageFrom(x, what) {
+    if (!x.ok) throw new Error(what + ' did not load (HTTP ' + x.status + ')');
+    const doc = parseHtml(x.text);
+    if (isErrorPage(doc)) throw new Error('The site showed "An error has occurred" for ' + what);
+    return doc;
+  }
+  // A write the engine sends: an HTTP error is noted (the next pass re-reads and retries), not ignored.
+  async function sent(p, notes, what) {
+    const r = await p;
+    if (r && r.ok === false && notes) notes.push(what + ' request failed (HTTP ' + r.status + ')');
+    return r;
   }
   // Run fn(doc) against a freshly loaded page, always closing any frame.
   async function withDoc(path, fn) {
@@ -106,24 +170,31 @@
   });
 
   // Generic content sweep for modules with a checkbox bulk form. state() -> { pub:[ids], unpub:[ids], bulk(action, field, ids) }.
-  // Unpublishes everything published, deletes everything unpublished, and repeats until nothing is left
-  // (or a pass makes no progress, in which case what is left is reported).
-  async function clearLoop(state) {
-    let cleared = 0, last = '';
-    for (let pass = 0; pass < 25; pass++) {
-      let s = await state();
-      if (!s.pub.length && !s.unpub.length) return { cleared, remaining: 0, why: whyOf(state) };
-      const sig = s.pub.length + '|' + s.unpub.length;
-      if (sig === last) break;
-      last = sig;
-      if (s.pub.length) { await s.bulk('Unpublish', 'cboxPublished', s.pub); s = await state(); }
-      if (!s.unpub.length) continue;
-      await s.bulk('Delete', 'cboxUnpublished', s.unpub);
-      cleared += s.unpub.length;
+  // Unpublishes everything published, deletes everything unpublished, re-reads, and repeats until nothing is left.
+  // RELAY FIX: item lists can be paged, so the next page can bring back the same NUMBER of rows with different
+  // items. A pass only counts as stuck when the very same item ids come back; after three stuck passes (with a
+  // growing pause, for a slow site) the loop stops and what is left is reported. "cleared" counts items that
+  // were seen and are gone, not requests sent.
+  async function clearLoop(state, maxPasses) {
+    state.notes = state.notes || [];
+    const seen = new Set();
+    let prev = '', stuck = 0, s = null;
+    for (let pass = 0; pass < (maxPasses || 400); pass++) {
+      s = await state();
+      const ids = s.pub.concat(s.unpub);
+      ids.forEach(i => seen.add(i));
+      if (!ids.length) break;
+      const key = ids.slice().sort().join(',');
+      if (key === prev) { if (++stuck >= 3) break; await sleep(1500 * stuck); }
+      else stuck = 0;
+      prev = key;
+      if (s.pub.length) { await sent(s.bulk('Unpublish', 'cboxPublished', s.pub), state.notes, 'Unpublish'); s = await state(); s.pub.concat(s.unpub).forEach(i => seen.add(i)); }
+      if (s.unpub.length) await sent(s.bulk('Delete', 'cboxUnpublished', s.unpub), state.notes, 'Delete');
       await sleep(250);
     }
-    const f = await state();
-    return { cleared, remaining: f.pub.length + f.unpub.length, why: whyOf(state) };
+    const f = s && !(s.pub.length + s.unpub.length) ? s : await state();
+    const left = f.pub.length + f.unpub.length;
+    return { cleared: Math.max(seen.size - left, 0), remaining: left, why: whyOf(state) };
   }
   // A handler can push human-readable reasons (why an item was left in place) onto state.notes.
   const whyOf = state => [...new Set(state.notes || [])].slice(0, 5).join('; ');
@@ -145,38 +216,60 @@
     // The agenda/item bulk endpoints only work when the page posts its own form, so this drives the category
     // page's own bulk functions in a hidden frame: unpublish agendas, delete agendas (which deletes their
     // items), then delete the loose items and default items.
+    // RELAY FIX: progress is judged by which checkboxes (ids) are on the page, not by their counts; a page
+    // that does not reload in time is noted and the page is reloaded, instead of silently ending the clear
+    // and reporting the count from before the last action.
     async clearItems(id) {
-      const f = await openFrame('/Admin/AgendaCenter/Category/Detail/' + id);
-      let cleared = 0, last = '', remaining = 0;
+      const url = '/Admin/AgendaCenter/Category/Detail/' + id;
+      const f = await openFrame(url);
+      const notes = [], seen = new Set();
+      let prev = '', stuck = 0, slow = 0;
+      const read = () => {
+        if (isSignInUrl(f.contentWindow.location.href)) throw new RelayStop('Signed out of Central while clearing Agenda Center. Sign in again and re-run.');
+        const d = f.contentDocument;
+        if (isErrorPage(d)) throw new Error('The site showed "An error has occurred" on the Agenda category page');
+        const boxes = re => [...d.querySelectorAll('input[type=checkbox][name]')].filter(c => re.test(c.name));
+        const r = { pubA: boxes(/^cboxPublishedAgenda$/), unpubA: boxes(/^cboxUnpublishedAgenda$/), items: boxes(/^cbox(?!Default)\w*Items$/), defs: boxes(/^cboxDefaultItems$/) };
+        r.all = r.pubA.concat(r.unpubA, r.items, r.defs);
+        r.all.forEach(c => seen.add(c.name + ':' + c.value));
+        return r;
+      };
+      const reload = async () => { const nav = afterLoad(f, 45000); f.contentWindow.location.href = url; await nav; };
+      let b;
       try {
-        for (let pass = 0; pass < 15; pass++) {
+        for (let pass = 0; pass < 300; pass++) {
           await sleep(1200);
+          b = read();
+          if (!b.all.length) break;
+          const key = b.all.map(c => c.name + ':' + c.value).sort().join(',');
+          if (key === prev) { if (++stuck >= 3) break; await sleep(1500 * stuck); }
+          else stuck = 0;
+          prev = key;
           const w = f.contentWindow, d = f.contentDocument;
           w.confirm = () => true; w.alert = () => {};
-          const boxes = re => [...d.querySelectorAll('input[type=checkbox][name]')].filter(c => re.test(c.name));
-          const pubA = boxes(/^cboxPublishedAgenda$/), unpubA = boxes(/^cboxUnpublishedAgenda$/);
-          const items = boxes(/^cbox(?!Default)\w*Items$/), defs = boxes(/^cboxDefaultItems$/);
-          remaining = pubA.length + unpubA.length + items.length + defs.length;
-          if (!remaining) break;
-          const sig = [pubA, unpubA, items, defs].map(a => a.length).join('|');
-          if (sig === last) break;
-          last = sig;
-          const run = async (list, tabId, fn) => {
+          const act = async (list, tabId, fn) => {
             if (tabId) { const t = d.getElementById(tabId); if (t) t.click(); }
             list.forEach(c => { c.checked = true; });
-            const nav = afterLoad(f);
+            const nav = afterLoad(f, 45000);
             fn();
             await nav;
           };
           try {
-            if (pubA.length) await run(pubA, null, () => w.agendaBulkActionsEx('unpublish', id, true, false, false, 'x'));
-            else if (unpubA.length) { await run(unpubA, null, () => w.agendaBulkActionsEx('delete', id, true, false, false, 'x')); cleared += unpubA.length; }
-            else if (items.length) { await run(items, 'lnkItems', () => w.itemBulkActionsEx('delete', id, true)); cleared += items.length; }
-            else { await run(defs, 'lnkDefaultItems', () => w.itemBulkActionsEx('delete', id, true)); cleared += defs.length; }
-          } catch (e) { break; }
+            if (b.pubA.length) await act(b.pubA, null, () => w.agendaBulkActionsEx('unpublish', id, true, false, false, 'x'));
+            else if (b.unpubA.length) await act(b.unpubA, null, () => w.agendaBulkActionsEx('delete', id, true, false, false, 'x'));
+            else if (b.items.length) await act(b.items, 'lnkItems', () => w.itemBulkActionsEx('delete', id, true));
+            else await act(b.defs, 'lnkDefaultItems', () => w.itemBulkActionsEx('delete', id, true));
+          } catch (e) {
+            if (e.fatal) throw e;
+            notes.push('the Agenda page did not finish reloading in time (' + e.message + ')');
+            if (++slow >= 4) break;
+            try { await reload(); } catch (e2) { if (e2.fatal) throw e2; }
+          }
         }
+        if (b && b.all.length) { try { await reload(); await sleep(1200); } catch (e) { if (e.fatal) throw e; } b = read(); }
       } finally { f.remove(); }
-      return { cleared, remaining };
+      const remaining = b ? b.all.length : 0;
+      return { cleared: Math.max(seen.size - remaining, 0), remaining, why: [...new Set(notes)].slice(0, 3).join('; ') };
     },
   };
 
@@ -203,9 +296,7 @@
     // Forms in the category's archive are not handled here.
     clearItems(id) {
       const state = async () => {
-        const x = await http('/Admin/FormCenter/Category/Detail/' + id);
-        if (!x.ok) throw new Error('Form Center category page did not load (' + x.status + ')');
-        const doc = parseHtml(x.text);
+        const doc = pageFrom(await http('/Admin/FormCenter/Category/Detail/' + id), 'Form Center category page');
         return {
           pub: cboxVals(doc, 'cboxPublishedItem'), unpub: cboxVals(doc, 'cboxUnpublishedItem'),
           bulk: (action, field, ids) => { const a = ajaxForm({ itemActionIDList: ids.join(',') + ',', categoryID: id }); return post('/Admin/FormCenter/Item/Bulk' + action, a.body, a.headers); },
@@ -245,9 +336,7 @@
     clearItems(id) {
       const notes = [];
       const state = async () => {
-        const x = await http('/Admin/Facilities/Category/Detail/' + id);
-        if (!x.ok) throw new Error('Facilities category page did not load (' + x.status + ')');
-        const doc = parseHtml(x.text);
+        const doc = pageFrom(await http('/Admin/Facilities/Category/Detail/' + id), 'Facilities category page');
         const pub = [], unpub = [];
         doc.querySelectorAll('input[name=categoryBulkActionSelectOne]').forEach(c => {
           const row = c.closest('.item') || c.parentElement;
@@ -260,13 +349,13 @@
             for (const fid of ids) {
               if (action === 'Unpublish') {
                 const a = ajaxForm({ id: fid, screenFrom: 'ItemList', statusID: 10, categoryID: id, isParentFacility: 'False', seoName: '', isAllCategoriesSearch: 'false', pageNumber: 1 });
-                await post('/Admin/Facilities/Item/UpdateStatus/', a.body, a.headers);
+                await sent(post('/Admin/Facilities/Item/UpdateStatus/', a.body, a.headers), notes, 'Unpublish facility ' + fid);
               } else {
                 const a = ajaxForm({});
                 const c = await post('/Admin/Facilities/Item/CanBeDeleted/' + fid, a.body, a.headers);
                 let code = 0;
                 try { code = JSON.parse(c.text || '{}').Deletable; } catch (e) { code = -1; }
-                if (code === 0) await post('/Admin/Facilities/Item/Delete/' + fid, a.body, a.headers);
+                if (code === 0) await sent(post('/Admin/Facilities/Item/Delete/' + fid, a.body, a.headers), notes, 'Delete facility ' + fid);
                 else notes.push('facility ' + fid + ' cannot be deleted (has sub-facilities or reservations; site code ' + code + ')');
               }
             }
@@ -358,7 +447,7 @@
           fd.delete('Previous'); fd.append('Previous', 'true'); fd.append('Previous', 'false'); fd.set('fromViewOptions', '1');
           return post(url, fd);
         });
-        const doc = parseHtml(r.text);
+        const doc = pageFrom(r, 'Calendar event list');
         const form = doc.getElementById('aspnetForm');
         if (!form) throw new Error('Calendar list did not load');
         return {
@@ -408,8 +497,13 @@
             Object.entries(cfg.itemList(id)).forEach(([k, v]) => fd.set(k, v));
             return post(cfg.post, fd);
           });
-          const bf = [...parseHtml(r.text).forms].find(f => f.querySelector('input[name^=cbox]'));
-          if (!bf) return { pub: [], unpub: [], bulk: null };
+          const doc = pageFrom(r, cfg.label + ' item list');
+          const bf = [...doc.forms].find(f => f.querySelector('input[name^=cbox]'));
+          // No checkboxes is only 'empty' when this is really the module's page; anything else is an error.
+          if (!bf) {
+            if (!doc.querySelector('input[name=strPage], input[name=strAction], input[name=strBulkAction]')) throw new Error(cfg.label + ' item list did not load as expected');
+            return { pub: [], unpub: [], bulk: null };
+          }
           return {
             pub: cboxVals(bf, 'cboxPublished'), unpub: cboxVals(bf, 'cboxUnpublished'),
             bulk: (action, field, ids) => { const fd = stripCbox(new FormData(bf)); fd.set('strBulkAction', action); ids.forEach(i => fd.append(field, i)); return post(cfg.post, fd); },
@@ -478,6 +572,7 @@
       });
       const x = await http(u);
       if (!x.ok) throw new Error('Staff Directory list did not load (' + x.status + ')');
+      if (/an error has occurred/i.test(x.text)) throw new Error('The site showed "An error has occurred" for the Staff Directory list');
       const doc = parseHtml('<div>' + x.text + '</div>');
       return [...doc.querySelectorAll('div[id^=div]')].map(e => {
         const a = e.querySelector('a[onmouseover]');
@@ -491,24 +586,32 @@
     remove(id) { return this.act({ strPage: 'CategoryDelete', lngCityDepartmentID: id, intParentID: 0, ysnSave: 1, lngContainerID: '' }); },
     // Staff and sub-departments inside a department. Sub-departments are emptied and removed first
     // (depth first); staff are unpublished, then deleted.
+    // RELAY FIX: up to three passes (with a pause) while anything is left, and failed requests are reported.
     async clearItems(id) {
       let cleared = 0;
+      const notes = [];
       const clearDept = async (dept, depth) => {
         if (depth > 8) return;
         for (const k of await this.children(dept)) {
           if (k.item) {
-            if (k.published !== false) await this.act({ strPage: 'ItemUnpublish', lngCityEmployeeID: k.id, lngCityDepartmentID: dept, intParentID: dept, lngContainerID: '', intTriggeredFrom: 0, intMenuItemType: 2, ysnSave: 1 });
-            await this.act({ strPage: 'ItemDelete', lngCityEmployeeID: k.id, lngCityDepartmentID: dept, intParentID: dept, lngContainerID: '', intTriggeredFrom: 0, ysnSave: 1 });
+            if (k.published !== false) await sent(this.act({ strPage: 'ItemUnpublish', lngCityEmployeeID: k.id, lngCityDepartmentID: dept, intParentID: dept, lngContainerID: '', intTriggeredFrom: 0, intMenuItemType: 2, ysnSave: 1 }), notes, 'Unpublish staff ' + k.id);
+            await sent(this.act({ strPage: 'ItemDelete', lngCityEmployeeID: k.id, lngCityDepartmentID: dept, intParentID: dept, lngContainerID: '', intTriggeredFrom: 0, ysnSave: 1 }), notes, 'Delete staff ' + k.id);
           } else {
             await clearDept(k.id, depth + 1);
-            if (k.published !== false) await this.act({ strPage: 'CategoryUnpublish', lngCityDepartmentID: k.id, intParentID: dept, intMenuItemType: 1, ysnSave: 1, lngContainerID: '' });
-            await this.act({ strPage: 'CategoryDelete', lngCityDepartmentID: k.id, intParentID: dept, ysnSave: 1, lngContainerID: '' });
+            if (k.published !== false) await sent(this.act({ strPage: 'CategoryUnpublish', lngCityDepartmentID: k.id, intParentID: dept, intMenuItemType: 1, ysnSave: 1, lngContainerID: '' }), notes, 'Unpublish sub-department ' + k.id);
+            await sent(this.act({ strPage: 'CategoryDelete', lngCityDepartmentID: k.id, intParentID: dept, ysnSave: 1, lngContainerID: '' }), notes, 'Delete sub-department ' + k.id);
           }
           cleared++;
         }
       };
-      await clearDept(id, 0);
-      return { cleared, remaining: (await this.children(id)).length };
+      let remaining = 0;
+      for (let pass = 0; pass < 3; pass++) {
+        await clearDept(id, 0);
+        remaining = (await this.children(id)).length;
+        if (!remaining) break;
+        await sleep(1500 * (pass + 1));
+      }
+      return { cleared, remaining, why: [...new Set(notes)].slice(0, 5).join('; ') };
     },
   };
 
@@ -712,7 +815,7 @@
 
   async function loadLive(section, prefix) {
     section.error = '';
-    try { section.live = await section.mod.list(); } catch (e) { section.error = e.message; section.live = []; }
+    try { section.live = await section.mod.list(); } catch (e) { if (e.fatal) throw e; section.error = e.message; section.live = []; }
     return classify(section, prefix);
   }
 
@@ -765,21 +868,22 @@
           cur = await find();
           if (!cur) { push(it, 'destroyed', note + 'removed'); continue; }
         }
+        // RELAY FIX: a slow site can show the old state for a moment, so re-check a few times (about 6 s in
+        // all) before deciding an unpublish or delete did not take.
+        const settle = async done => { let c; for (let i = 0; i < 4; i++) { await sleep(i ? 1000 * i : 300); c = await find(); if (done(c)) break; } return c; };
         if (cur.published !== false) {
           const r = await section.mod.unpublish(cat.id);
           if (!r.ok) throw new Error('Unpublish failed (' + r.status + ')');
-          await sleep(300);
-          cur = await find();
+          cur = await settle(c => !c || c.published !== true);
           if (!cur) { push(it, 'destroyed', note + 'removed during unpublish'); continue; }
           if (cur.published === true) throw new Error('Still published after unpublish');
         }
         const r2 = await section.mod.remove(cat.id);
         if (!r2.ok) throw new Error('Delete failed (' + r2.status + ')');
-        await sleep(300);
-        cur = await find();
-        if (cur) push(it, 'not deleted', 'Unpublished, but the category is still there. It probably still contains items' + (clearable ? '.' : supported ? ' (contents were not cleared because that option is off).' : ' (content clearing is not supported for this module yet).'));
+        cur = r2.kept ? await find() : await settle(c => !c);
+        if (cur) push(it, 'not deleted','Unpublished, but the category is still there. It probably still contains items' + (clearable ? '.' : supported ? ' (contents were not cleared because that option is off).' : ' (content clearing is not supported for this module yet).'));
         else push(it, 'destroyed', note + (cat.published === false ? 'deleted' : 'unpublished, then deleted'));
-      } catch (e) { push(it, e.blocked ? 'blocked' : 'failed', e.message); }
+      } catch (e) { if (e.fatal) { e.partial = results; throw e; } push(it, e.blocked ? 'blocked' : 'failed', e.message); }
       await sleep(250);
     }
     return results;
@@ -800,6 +904,23 @@
     if (props) Object.entries(props).forEach(([k, v]) => k === 'style' ? (e.style.cssText = v) : (e[k] = v));
     kids.forEach(k => k != null && e.append(k));
     return e;
+  }
+  // In-page confirmation (instead of the browser's confirm/prompt, which freeze the page and any automation).
+  // requireText: the user must type this exact word to continue.
+  function askInPage(message, requireText) {
+    return new Promise(resolve => {
+      const ov = el('div', { style: 'position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:100002;display:flex;align-items:center;justify-content:center' });
+      const bx = el('div', { style: 'background:#fff;color:#222;padding:18px;border-radius:6px;width:480px;max-width:92vw;max-height:80vh;overflow:auto;font:14px Arial,sans-serif' });
+      const txt = el('div', { style: 'white-space:pre-wrap;margin-bottom:12px', textContent: message });
+      const inp = requireText ? el('input', { type: 'text', placeholder: 'Type ' + requireText, style: 'width:100%;box-sizing:border-box;margin-bottom:10px', 'aria-label': 'Type ' + requireText + ' to continue' }) : null;
+      const ok = el('button', { type: 'button', textContent: requireText ? 'Run' : 'OK', disabled: !!requireText, style: 'background:#b3261e;color:#fff;border:0;padding:5px 14px;border-radius:3px;cursor:pointer' });
+      const no = el('button', { type: 'button', textContent: 'Cancel', style: 'margin-left:8px;padding:5px 12px' });
+      const done = v => { ov.remove(); resolve(v); };
+      if (inp) inp.oninput = () => { ok.disabled = inp.value !== requireText; };
+      ok.onclick = () => done(true); no.onclick = () => done(false);
+      bx.append(txt, inp, el('div', {}, ok, no)); ov.append(bx); document.body.append(ov);
+      (inp || ok).focus();
+    });
   }
   const BADGE = { delete: '#b3261e', missing: '#777', blocked: '#b36b00', ambiguous: '#b36b00', repeat: '#777' };
   const LABEL = { delete: 'DESTROY', missing: 'NOT FOUND - skip', blocked: 'BLOCKED', ambiguous: 'AMBIGUOUS - skip', repeat: 'REPEAT - skip' };
@@ -851,11 +972,21 @@
       if (plan) classify(plan.sections[0], prefixInp.value);
       refreshSummary();
     }
+    // Each read gets a ticket; a slower earlier read (e.g. the module guessed on open, or the refresh after a
+    // run) that finishes after the user switched modules is thrown away instead of replacing the list.
+    let siteTicket = 0;
     async function loadSite() {
-      summaryEl.textContent = 'Reading ' + siteMod.label + ' categories...';
-      pickList.textContent = ''; checked.clear(); plan = null;
-      try { siteCats = await siteMod.list(); }
-      catch (e) { siteCats = []; pickList.textContent = 'Cannot read this module: ' + e.message; refreshSummary(); return; }
+      const ticket = ++siteTicket, mod = siteMod;
+      summaryEl.textContent = 'Reading ' + mod.label + ' categories...';
+      pickList.textContent = ''; checked.clear(); plan = null; siteCats = []; refreshSummary();
+      let cats;
+      try { cats = await mod.list(); }
+      catch (e) {
+        if (ticket !== siteTicket) return;
+        siteCats = []; pickList.textContent = 'Cannot read this module: ' + e.message; refreshSummary(); return;
+      }
+      if (ticket !== siteTicket || mod !== siteMod || mode !== 'site') return;
+      siteCats = cats;
       renderPick(); syncPlan();
     }
     function setMode(m) {
@@ -934,7 +1065,8 @@
       try { plan = parseWorkbook(await f.arrayBuffer(), isCsv ? { forceModule: sel.value } : {}); }
       catch (e) { sectionsEl.textContent = 'Could not read the file: ' + e.message; return; }
       summaryEl.textContent = 'Reading what exists on the site...';
-      for (const s of plan.sections) await loadLive(s, prefixInp.value);
+      try { for (const s of plan.sections) await loadLive(s, prefixInp.value); }
+      catch (e) { plan = null; renderAll(); summaryEl.textContent = 'STOPPED: ' + e.message; return; }
       renderAll();
     });
     sel.onchange = () => { if (file.files[0]) file.dispatchEvent(new Event('change')); };
@@ -943,17 +1075,27 @@
       const inc = included();
       if (live) {
         const names = inc.flatMap(s => s.items.filter(i => i.status === 'delete').map(i => s.mod.label + ': ' + i.name));
-        const typed = prompt('LIVE RUN on ' + location.host + '\n\nThis will ' + (clearCb.checked ? 'DELETE EVERYTHING INSIDE and then delete ' : 'delete (categories only, contents untouched) ') + names.length + ' categor' + (names.length === 1 ? 'y' : 'ies') + ':\n' + names.slice(0, 12).join('\n') + (names.length > 12 ? '\n...and ' + (names.length - 12) + ' more' : '') + '\n\nType DELETE to continue.');
-        if (typed !== 'DELETE') return;
+        const okToRun = await askInPage('LIVE RUN on ' + location.host + '\n\nThis will ' + (clearCb.checked ? 'DELETE EVERYTHING INSIDE and then delete ' : 'delete (categories only, contents untouched) ') + names.length + ' categor' + (names.length === 1 ? 'y' : 'ies') + ':\n' + names.slice(0, 12).join('\n') + (names.length > 12 ? '\n...and ' + (names.length - 12) + ' more' : '') + '\n\nType DELETE to continue.', 'DELETE');
+        if (!okToRun) return;
       }
       busy = true; refreshSummary(); results = []; logEl.textContent = ''; dlBtn.disabled = true;
+      netNotice = log;
       log((live ? 'LIVE RUN' : 'DRY RUN') + ' on ' + location.host);
-      for (const s of inc) results.push(...await runSection(s, live, prefixInp.value, log, { clearContents: clearCb.checked }));
-      const c = k => results.filter(r => r.status === k).length;
-      log('\nDone. ' + (live ? 'Destroyed ' + c('destroyed') + ', not deleted ' + c('not deleted') + ', failed ' + c('failed') : 'Would destroy ' + c('would destroy')) + ', skipped ' + c('skipped') + ', blocked ' + c('blocked') + '.');
+      try {
+        for (const s of inc) results.push(...await runSection(s, live, prefixInp.value, log, { clearContents: clearCb.checked }));
+        const c = k => results.filter(r => r.status === k).length;
+        log('\nDone. ' + (live ? 'Destroyed ' + c('destroyed') + ', not deleted ' + c('not deleted') + ', failed ' + c('failed') : 'Would destroy ' + c('would destroy')) + ', skipped ' + c('skipped') + ', blocked ' + c('blocked') + '.');
+      } catch (e) {
+        if (e.partial) results.push(...e.partial);
+        log('\nSTOPPED: ' + e.message + '\nThe log above (and the results CSV) show what finished before the stop.');
+      }
       busy = false; dlBtn.disabled = !results.length;
-      if (mode === 'site') await loadSite();
-      else { for (const s of inc) await loadLive(s, prefixInp.value); renderAll(); }
+      // A dry run changed nothing: keep the ticked list so the Live run can follow straight away.
+      if (!live) { refreshSummary(); return; }
+      try {
+        if (mode === 'site') await loadSite();
+        else { for (const s of inc) await loadLive(s, prefixInp.value); renderAll(); }
+      } catch (e) { summaryEl.textContent = 'STOPPED: ' + e.message; }
     }
     dryBtn.onclick = () => run(false);
     liveBtn.onclick = () => run(true);
@@ -965,7 +1107,6 @@
     box.append(
       el('h2', { textContent: 'Bulk Destroy (Categories and Contents)', style: 'margin:0 0 4px;color:#b3261e' }),
       el('div', { style: 'color:#555', textContent: 'Site: ' + location.host }),
-      el('div', { style: 'color:#555;font-size:13px', textContent: 'Facilities and Form Center contents are not cleared yet: those categories delete only if already empty.' }),
       modeRow, fileBox, siteBox, prefixRow, clearRow, summaryEl, sectionsEl,
       el('div', { style: 'margin-top:12px' }, dryBtn, liveBtn, dlBtn, closeBtn),
       logEl
