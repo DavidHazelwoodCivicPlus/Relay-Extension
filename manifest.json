@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "WebCentral Relay - Bulk Tools",
+  "version": "0.7.0",
+  "description": "Bulk create and bulk destroy categories (and content) across CivicPlus Central admin modules, plus Document Center / Public Images folder creation, driven by one XLSX. Click the toolbar icon on an admin page to open it.",
+  "permissions": ["storage", "scripting", "activeTab"],
+  "action": {
+    "default_title": "WebCentral Relay - Bulk Tools"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["*://*/Admin/*", "*://*/admin/*"],
+      "js": ["vendor/xlsx.full.min.js", "content.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}
